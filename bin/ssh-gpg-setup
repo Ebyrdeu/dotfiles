@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+readonly DOTFILES_DIR
+
+source "$DOTFILES_DIR/lib/ui.sh"
+source "$DOTFILES_DIR/lib/system.sh"
+
+readonly SSH_DIRECTORY="$HOME/.ssh"
+readonly SSH_KEY_PATH="$SSH_DIRECTORY/id_ed25519"
+readonly SSH_KNOWN_HOSTS_PATH="$SSH_DIRECTORY/known_hosts"
+readonly GIT_HOSTS=(github.com gitlab.com)
+readonly REQUIRED_PACKAGES=(openssh-clients gnupg2 pinentry git)
+
+list_gpg_key_ids() {
+    gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '/^sec/ {print $5}'
+}
+
+copy_to_windows_clipboard() {
+    if command -v clip.exe >/dev/null 2>&1; then
+        clip.exe
+        log_ok "Copied to the Windows clipboard"
+    else
+        log_warn "clip.exe not found, copy the key from the output above"
+    fi
+}
+
+ensure_required_packages() {
+    log_info "Checking required packages"
+    install_packages "${REQUIRED_PACKAGES[@]}"
+}
+
+generate_ssh_key() {
+    local comment
+    if [[ -f "$SSH_KEY_PATH" ]]; then
+        log_warn "SSH key already exists: $SSH_KEY_PATH"
+        return
+    fi
+
+    read -rp "Email for the SSH key comment: " comment
+    comment=${comment:-"$(whoami)@$(hostname)"}
+    mkdir -p "$SSH_DIRECTORY"
+    ssh-keygen -t ed25519 -C "$comment" -f "$SSH_KEY_PATH"
+    log_ok "SSH key generated"
+}
+
+start_ssh_agent_and_add_key() {
+    if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+        eval "$(ssh-agent -s)"
+    fi
+    ssh-add "$SSH_KEY_PATH" 2>/dev/null || log_warn "Key was not added to the agent"
+}
+
+trust_git_hosts() {
+    log_info "Scanning host keys for ${GIT_HOSTS[*]}"
+    touch "$SSH_KNOWN_HOSTS_PATH"
+    ssh-keyscan -H "${GIT_HOSTS[@]}" 2>/dev/null >> "$SSH_KNOWN_HOSTS_PATH" || true
+    sort -u "$SSH_KNOWN_HOSTS_PATH" -o "$SSH_KNOWN_HOSTS_PATH"
+}
+
+setup_ssh() {
+    log_info "Setting up SSH"
+    generate_ssh_key
+    start_ssh_agent_and_add_key
+    trust_git_hosts
+
+    print_separator
+    cat "$SSH_KEY_PATH.pub"
+    print_separator
+    copy_to_windows_clipboard < "$SSH_KEY_PATH.pub"
+}
+
+setup_gpg() {
+    local new_key_id
+
+    log_info "Setting up GPG"
+    if [[ -n "$(list_gpg_key_ids)" ]]; then
+        log_warn "GPG keys already exist"
+        if ! confirm "Generate a NEW key anyway?"; then
+            return
+        fi
+    fi
+
+    gpg --full-generate-key
+
+    new_key_id="$(list_gpg_key_ids | tail -n 1)"
+    if [[ -z "$new_key_id" ]]; then
+        return
+    fi
+
+    log_info "New key id: $new_key_id"
+    if confirm "Copy the public key to the clipboard?" y; then
+        gpg --armor --export "$new_key_id" | copy_to_windows_clipboard
+    fi
+}
+
+choose_gpg_key_id() {
+    local key_ids chosen_key_id
+    mapfile -t key_ids < <(list_gpg_key_ids)
+
+    case ${#key_ids[@]} in
+        0)
+            return 1
+            ;;
+        1)
+            echo "${key_ids[0]}"
+            ;;
+        *)
+            gpg --list-secret-keys --keyid-format LONG >&2
+            read -rp "Several keys found. Paste the key id to use: " chosen_key_id
+            echo "$chosen_key_id"
+            ;;
+    esac
+}
+
+link_gpg_key_to_git() {
+    local key_id
+
+    log_info "Configuring Git commit signing"
+    if ! key_id="$(choose_gpg_key_id)"; then
+        log_error "No GPG secret keys found, set up GPG first"
+        return
+    fi
+
+    git config --global user.signingkey "$key_id"
+    git config --global commit.gpgsign true
+    git config --global gpg.program gpg
+    log_ok "Git signs commits with key $key_id"
+}
+
+show_keys() {
+    local key_id
+
+    echo
+    log_info "SSH public key"
+    if [[ -f "$SSH_KEY_PATH.pub" ]]; then
+        cat "$SSH_KEY_PATH.pub"
+    else
+        log_warn "No SSH public key found"
+    fi
+
+    echo
+    log_info "GPG public keys"
+    if [[ -z "$(list_gpg_key_ids)" ]]; then
+        log_warn "No GPG secret keys found"
+    fi
+    for key_id in $(list_gpg_key_ids); do
+        echo "Key id: $key_id"
+        print_separator
+        gpg --armor --export "$key_id"
+        print_separator
+    done
+
+    echo
+    log_info "Git signing"
+    echo "Signing key: $(git config --global user.signingkey || echo 'not set')"
+    echo "Sign commits: $(git config --global commit.gpgsign || echo 'not set')"
+    echo
+    read -rp "Press Enter to continue..."
+}
+
+delete_ssh_key() {
+    if [[ ! -f "$SSH_KEY_PATH" ]]; then
+        log_warn "No SSH key found"
+        return
+    fi
+
+    if confirm "DELETE the SSH key $SSH_KEY_PATH?"; then
+        rm -f "$SSH_KEY_PATH" "$SSH_KEY_PATH.pub"
+        log_ok "SSH key deleted"
+    fi
+}
+
+delete_gpg_key() {
+    local key_id
+
+    gpg --list-secret-keys --keyid-format LONG
+    read -rp "Key id to DELETE: " key_id
+    if [[ -z "$key_id" ]]; then
+        log_warn "Cancelled"
+        return
+    fi
+
+    if confirm "Are you SURE?"; then
+        gpg --delete-secret-keys "$key_id" || true
+        gpg --delete-keys "$key_id" || true
+        log_ok "GPG key deleted"
+    fi
+}
+
+print_menu() {
+    echo
+    printf '%s%s%s\n' "$COLOR_BOLD" "SSH and GPG manager" "$COLOR_RESET"
+    echo "1) Set up SSH"
+    echo "2) Set up GPG"
+    echo "3) Set up both and link GPG to Git (recommended)"
+    echo "4) Show keys"
+    echo "5) Link GPG to Git"
+    echo "6) Delete SSH key"
+    echo "7) Delete GPG key"
+    echo "0) Exit"
+}
+
+main() {
+    local choice
+
+    require_fedora
+
+    while true; do
+        print_menu
+        read -rp "Select an option: " choice
+        case $choice in
+            1) ensure_required_packages; setup_ssh ;;
+            2) ensure_required_packages; setup_gpg ;;
+            3) ensure_required_packages; setup_ssh; setup_gpg; link_gpg_key_to_git ;;
+            4) show_keys ;;
+            5) ensure_required_packages; link_gpg_key_to_git ;;
+            6) delete_ssh_key ;;
+            7) delete_gpg_key ;;
+            0) exit 0 ;;
+            *) log_warn "Invalid option" ;;
+        esac
+    done
+}
+
+main

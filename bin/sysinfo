@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+readonly DOTFILES_DIR
+
+source "$DOTFILES_DIR/lib/ui.sh"
+source "$DOTFILES_DIR/lib/system.sh"
+
+readonly USAGE_BAR_WIDTH=15
+readonly LABEL_WIDTH=12
+
+print_section() {
+    printf '\n%s%s%s\n' "$COLOR_BLUE" "$1" "$COLOR_RESET"
+    print_separator
+}
+
+print_row() {
+    printf '%s%-*s%s %s\n' "$COLOR_GREEN" "$LABEL_WIDTH" "$1" "$COLOR_RESET" "$2"
+}
+
+draw_usage_bar() {
+    local percent=$1
+    local filled=$((percent * USAGE_BAR_WIDTH / 100))
+    local empty=$((USAGE_BAR_WIDTH - filled))
+
+    printf '%s[%s%s%s%s]%s %3d%%' \
+        "$COLOR_GREY" "$(repeat_character '#' "$filled")" \
+        "$COLOR_RESET" "$(repeat_character '-' "$empty")" \
+        "$COLOR_GREY" "$COLOR_RESET" "$percent"
+}
+
+print_usage_row() {
+    local label=$1 percent=$2 details=$3
+    print_row "$label" "$(draw_usage_bar "$percent")  $details"
+}
+
+read_environment() {
+    if is_wsl; then
+        echo "WSL ($WSL_DISTRO_NAME)"
+    else
+        echo "Linux"
+    fi
+}
+
+read_os_name() {
+    if [[ -r /etc/os-release ]]; then
+        (source /etc/os-release && echo "$NAME $VERSION_ID")
+    else
+        uname -s
+    fi
+}
+
+read_uptime() {
+    uptime -p | sed 's/^up //'
+}
+
+count_installed_packages() {
+    if command -v rpm >/dev/null 2>&1; then
+        echo "$(rpm -qa | wc -l) (rpm)"
+    else
+        echo "N/A"
+    fi
+}
+
+read_cpu_model() {
+    local model
+    model="$(awk -F: '/model name|Hardware/ {print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+
+    if [[ -z "$model" ]]; then
+        echo "N/A"
+        return
+    fi
+
+    sed -E \
+        -e 's/^[[:space:]]+//' \
+        -e 's/[0-9]+th Gen //' \
+        -e 's/\(R\)//g' -e 's/\(TM\)//g' \
+        -e 's/ CPU @.*//' \
+        -e 's/ Processor//' \
+        -e 's/ +/ /g' <<< "$model"
+}
+
+list_nvidia_gpu_names() {
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true
+    fi
+}
+
+list_pci_gpu_names() {
+    if ! command -v lspci >/dev/null 2>&1; then
+        return
+    fi
+
+    { lspci -nn 2>/dev/null | grep -iE 'vga|3d|display' || true; } \
+        | cut -d: -f3- \
+        | sed -E \
+            -e 's/\[(VGA|Display|3D) controller\]//' \
+            -e 's/Corporation//' \
+            -e 's/Advanced Micro Devices, Inc\. //' \
+            -e 's/\[AMD\/ATI\]//' \
+            -e 's/NVIDIA //' \
+            -e 's/Intel //' \
+            -e 's/ \(rev .*//' \
+            -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//'
+}
+
+name_matches_any() {
+    local name=$1 known_name
+    shift
+    for known_name in "$@"; do
+        if [[ "$known_name" == *"$name"* || "$name" == *"$known_name"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+read_gpu_names() {
+    local names=() name
+
+    while IFS= read -r name; do
+        if [[ -n "$name" ]]; then
+            names+=("$name")
+        fi
+    done < <(list_nvidia_gpu_names)
+
+    while IFS= read -r name; do
+        if [[ -n "$name" ]] && ! name_matches_any "$name" "${names[@]}"; then
+            names+=("$name")
+        fi
+    done < <(list_pci_gpu_names)
+
+    if [[ ${#names[@]} -eq 0 ]]; then
+        echo "N/A"
+        return
+    fi
+
+    printf '%s' "${names[0]}"
+    for name in "${names[@]:1}"; do
+        printf ', %s' "$name"
+    done
+    echo
+}
+
+print_memory_usage() {
+    local total_kib available_kib used_kib
+    read -r total_kib available_kib < <(awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {print t, a}' /proc/meminfo)
+    used_kib=$((total_kib - available_kib))
+
+    print_usage_row "MEMORY" "$((used_kib * 100 / total_kib))" \
+        "$(awk -v used="$used_kib" -v total="$total_kib" \
+            'BEGIN { printf "%.1f / %.1f GiB", used / 1048576, total / 1048576 }')"
+}
+
+print_disk_usage() {
+    local total used percent
+    read -r total used percent < <(df -h / | awk 'NR==2 {print $2, $3, $5}')
+
+    print_usage_row "STORAGE" "${percent%\%}" "$used / $total"
+}
+
+main() {
+    print_section "SYSTEM OVERVIEW"
+    print_row "USER" "$(whoami)@$(hostname)"
+    print_row "ENVIRONMENT" "$(read_environment)"
+    print_row "OS" "$(read_os_name)"
+    print_row "KERNEL" "$(uname -r)"
+    print_row "UPTIME" "$(read_uptime)"
+    print_row "PACKAGES" "$(count_installed_packages)"
+
+    print_section "HARDWARE"
+    print_row "CPU" "$(read_cpu_model)"
+    print_row "GPU" "$(read_gpu_names)"
+
+    print_section "RESOURCES"
+    print_memory_usage
+    print_disk_usage
+}
+
+main

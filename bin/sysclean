@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+readonly DOTFILES_DIR
+
+source "$DOTFILES_DIR/lib/ui.sh"
+source "$DOTFILES_DIR/lib/system.sh"
+
+free_bytes_on_root() {
+    df --output=avail -B1 / | tail -n 1 | tr -d ' '
+}
+
+human_size() {
+    numfmt --to=iec --suffix=B "$1"
+}
+
+clean_package_manager() {
+    log_info "Removing unused packages and the dnf cache"
+    run sudo dnf autoremove -y
+    run sudo dnf clean all
+}
+
+shrink_journal() {
+    if command -v journalctl >/dev/null 2>&1; then
+        log_info "Keeping only the last 7 days of system logs"
+        run sudo journalctl --vacuum-time=7d
+    fi
+}
+
+prune_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        return
+    fi
+
+    if confirm "Remove stopped containers, unused networks and dangling images?" y; then
+        run docker system prune -f
+    fi
+}
+
+clear_user_cache() {
+    local cache_directory="$HOME/.cache"
+    if [[ ! -d "$cache_directory" ]]; then
+        return
+    fi
+
+    log_info "$cache_directory currently uses $(du -sh "$cache_directory" | cut -f1)"
+    if confirm "Empty it? Tools will rebuild their caches when needed"; then
+        find "$cache_directory" -mindepth 1 -delete
+    fi
+}
+
+main() {
+    require_fedora
+    require_regular_user
+
+    local free_before free_after
+    free_before="$(free_bytes_on_root)"
+
+    clean_package_manager
+    shrink_journal
+    prune_docker
+    clear_user_cache
+
+    free_after="$(free_bytes_on_root)"
+    print_separator
+    log_ok "Free space on /: $(human_size "$free_before") -> $(human_size "$free_after")"
+}
+
+main

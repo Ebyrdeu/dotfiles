@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+readonly DOTFILES_DIR
+
+source "$DOTFILES_DIR/lib/ui.sh"
+source "$DOTFILES_DIR/lib/system.sh"
+
+PARTIAL_ARCHIVE_PATH=""
+
+print_usage_and_exit() {
+    echo "Usage: $(basename "$0") <directory>" >&2
+    exit 1
+}
+
+require_existing_directory() {
+    local directory_path=$1
+    if [[ ! -d "$directory_path" ]]; then
+        log_error "Directory '$directory_path' does not exist"
+        exit 1
+    fi
+}
+
+refuse_archive_inside_directory() {
+    local directory_path=$1 archive_path=$2
+    if [[ "$archive_path" == "$directory_path"/* ]]; then
+        log_error "The archive would be created inside '$directory_path', run this from its parent directory"
+        exit 1
+    fi
+}
+
+confirm_overwrite_if_archive_exists() {
+    local archive_path=$1
+    if [[ -f "$archive_path" ]] && ! confirm "'$archive_path' already exists. Overwrite?"; then
+        log_info "Cancelled, nothing was changed"
+        exit 0
+    fi
+}
+
+directory_size_in_bytes() {
+    du -sb "$1" | cut -f1
+}
+
+file_size_in_bytes() {
+    stat -c%s "$1"
+}
+
+human_readable_size() {
+    du -sh "$1" | cut -f1
+}
+
+percent_saved() {
+    local original_bytes=$1 packed_bytes=$2
+    awk -v original="$original_bytes" -v packed="$packed_bytes" \
+        'BEGIN { printf "%.2f", (original > 0 ? 100 - packed / original * 100 : 0) }'
+}
+
+show_progress_if_possible() {
+    local total_bytes=$1
+    if command -v pv >/dev/null 2>&1 && [[ $total_bytes -gt 0 ]]; then
+        pv --size "$total_bytes" --name Compressing
+    else
+        cat
+    fi
+}
+
+remove_partial_archive() {
+    rm -f "$PARTIAL_ARCHIVE_PATH"
+}
+
+write_compressed_archive() {
+    local directory_path=$1 destination=$2 compressor=$3 original_bytes=$4
+
+    tar --create --file=- \
+        --directory="$(dirname "$directory_path")" "$(basename "$directory_path")" \
+        | show_progress_if_possible "$original_bytes" \
+        | "$compressor" > "$destination"
+}
+
+print_summary_row() {
+    printf '   %-10s %s\n' "$1" "$2"
+}
+
+print_summary() {
+    local directory_path=$1 archive_path=$2 original_bytes=$3 packed_bytes
+
+    packed_bytes="$(file_size_in_bytes "$archive_path")"
+
+    print_separator
+    log_ok "Archive created"
+    print_summary_row "File:" "$archive_path"
+    print_summary_row "Original:" "$(human_readable_size "$directory_path")"
+    print_summary_row "Packed:" "$(human_readable_size "$archive_path")"
+    print_summary_row "Saved:" "$(percent_saved "$original_bytes" "$packed_bytes")%"
+}
+
+create_archive() {
+    local directory_path=$1 archive_path=$2 compressor original_bytes
+
+    compressor="$(first_available pigz gzip)"
+    original_bytes="$(directory_size_in_bytes "$directory_path")"
+
+    PARTIAL_ARCHIVE_PATH="$archive_path.partial"
+    trap remove_partial_archive EXIT
+
+    log_info "Archiving $(basename "$directory_path") with tar and $compressor"
+    write_compressed_archive "$directory_path" "$PARTIAL_ARCHIVE_PATH" "$compressor" "$original_bytes"
+    mv "$PARTIAL_ARCHIVE_PATH" "$archive_path"
+
+    print_summary "$directory_path" "$archive_path" "$original_bytes"
+}
+
+main() {
+    if [[ $# -ne 1 ]]; then
+        print_usage_and_exit
+    fi
+
+    local directory_path archive_path
+
+    require_existing_directory "$1"
+    directory_path="$(realpath "$1")"
+    archive_path="$PWD/$(basename "$directory_path").tar.gz"
+
+    refuse_archive_inside_directory "$directory_path" "$archive_path"
+    confirm_overwrite_if_archive_exists "$archive_path"
+    create_archive "$directory_path" "$archive_path"
+}
+
+main "$@"

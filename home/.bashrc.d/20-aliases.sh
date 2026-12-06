@@ -1,0 +1,28 @@
+alias ls='ls -alhrt --color=auto'
+alias dnf='sudo dnf'
+
+if command -v rg &>/dev/null; then
+    alias grep='rg --smart-case --color=auto --line-number'
+else
+    alias grep='grep --color=auto -n'
+fi
+
+alias g='git'
+alias ga='git add -p'
+alias gaa='git add .'
+alias gc='git commit -m'
+alias gst='git status'
+alias gp='git pull'
+alias gf='git fetch --all --prune'
+
+alias d='docker'
+alias dcont='docker container'
+alias dcomp='docker compose'
+
+alias dps='docker ps -a'
+alias dls='docker container ls -a'
+
+alias drc='docker rm $(docker ps -aq 2>/dev/null) 2>/dev/null || true'
+alias dri='docker rmi $(docker images -q -f dangling=true 2>/dev/null) 2>/dev/null || true'
+alias drv='docker volume rm $(docker volume ls -q 2>/dev/null) 2>/dev/null || true'
+alias dclean='docker system prune -af --volumes'

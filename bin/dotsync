@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+readonly DOTFILES_DIR
+
+source "$DOTFILES_DIR/lib/ui.sh"
+source "$DOTFILES_DIR/lib/system.sh"
+
+source "$DOTFILES_DIR/steps/link-dotfiles.sh"
+
+warn_about_uncommitted_changes() {
+    if [[ -n "$(git -C "$DOTFILES_DIR" status --porcelain)" ]]; then
+        log_warn "The dotfiles repository has uncommitted changes"
+    fi
+}
+
+pull_latest_changes() {
+    local commit_before commit_after
+    commit_before="$(git -C "$DOTFILES_DIR" rev-parse HEAD)"
+
+    run git -C "$DOTFILES_DIR" pull --ff-only
+
+    commit_after="$(git -C "$DOTFILES_DIR" rev-parse HEAD)"
+    if [[ "$commit_before" == "$commit_after" ]]; then
+        log_info "Already up to date"
+        return
+    fi
+
+    log_info "New commits:"
+    git -C "$DOTFILES_DIR" log --oneline "$commit_before..$commit_after"
+}
+
+main() {
+    require_command git
+    require_command stow
+
+    warn_about_uncommitted_changes
+    pull_latest_changes
+    link_dotfiles
+}
+
+main

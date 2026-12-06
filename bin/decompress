@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+readonly DOTFILES_DIR
+
+source "$DOTFILES_DIR/lib/ui.sh"
+source "$DOTFILES_DIR/lib/system.sh"
+
+readonly SUPPORTED_FORMATS="tar.gz, tar.bz2, tar.xz, tar.zst, tar, zip, 7z, rar, zst, gz"
+
+print_usage_and_exit() {
+    {
+        echo "Usage:   $(basename "$0") <archive> [destination_directory]"
+        echo "Example: $(basename "$0") archive.tar.gz"
+        echo "Example: $(basename "$0") archive.tar.gz ./output"
+    } >&2
+    exit 1
+}
+
+require_existing_file() {
+    local file_path=$1
+    if [[ ! -f "$file_path" ]]; then
+        log_error "File '$file_path' not found"
+        exit 1
+    fi
+}
+
+stream_with_progress() {
+    if command -v pv >/dev/null 2>&1; then
+        pv "$1"
+    else
+        cat "$1"
+    fi
+}
+
+extract_tarball() {
+    local archive=$1 destination=$2
+    shift 2
+    local compressor
+    local tar_options=(--extract --file=- --directory="$destination")
+
+    if [[ $# -gt 0 ]]; then
+        compressor="$(first_available "$@")"
+        log_info "Decompressing with $compressor"
+        tar_options+=(--use-compress-program="$compressor")
+    fi
+
+    stream_with_progress "$archive" | tar "${tar_options[@]}"
+}
+
+extract_single_compressed_file() {
+    local archive=$1 destination=$2
+    shift 2
+    local decompressor output_path
+    decompressor="$(first_available "$@")"
+    output_path="$destination/$(basename "${archive%.*}")"
+
+    log_info "Decompressing with $decompressor to $output_path"
+    "$decompressor" -dc "$archive" > "$output_path"
+}
+
+extract_zip() {
+    require_command unzip
+    unzip "$1" -d "$2"
+}
+
+extract_seven_zip() {
+    require_command 7z
+    7z x "$1" -o"$2"
+}
+
+extract_rar() {
+    require_command unrar
+    unrar x "$1" "$2/"
+}
+
+extract_archive() {
+    local archive=$1 destination=$2
+
+    case "${archive,,}" in
+        *.tar.gz|*.tgz)   extract_tarball "$archive" "$destination" pigz gzip ;;
+        *.tar.bz2|*.tbz2) extract_tarball "$archive" "$destination" pbzip2 bzip2 ;;
+        *.tar.xz|*.txz)   extract_tarball "$archive" "$destination" pixz xz ;;
+        *.tar.zst|*.tzst) extract_tarball "$archive" "$destination" zstd ;;
+        *.tar)            extract_tarball "$archive" "$destination" ;;
+        *.zip)            extract_zip "$archive" "$destination" ;;
+        *.7z)             extract_seven_zip "$archive" "$destination" ;;
+        *.rar)            extract_rar "$archive" "$destination" ;;
+        *.zst)            extract_single_compressed_file "$archive" "$destination" zstd ;;
+        *.gz)             extract_single_compressed_file "$archive" "$destination" pigz gzip ;;
+        *)
+            log_error "Unknown format: $archive"
+            log_error "Supported formats: $SUPPORTED_FORMATS"
+            exit 1
+            ;;
+    esac
+}
+
+main() {
+    if [[ $# -lt 1 || $# -gt 2 ]]; then
+        print_usage_and_exit
+    fi
+
+    local archive=$1 destination=${2:-.}
+
+    require_existing_file "$archive"
+    mkdir -p "$destination"
+
+    log_info "Extracting $archive to $destination"
+    extract_archive "$archive" "$destination"
+    log_ok "Extracted to $destination"
+}
+
+main "$@"
